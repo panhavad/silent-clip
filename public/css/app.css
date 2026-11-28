@@ -163,19 +163,24 @@ main { padding: 24px; max-width: 1400px; margin: 0 auto; }
 .calendar.week { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .calendar.month { grid-template-columns: repeat(7, minmax(0, 1fr)); }
 .cal-dow { text-align: center; color: var(--muted); font-size: 12px; font-weight: 700; }
-.cal-day { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 8px; display: grid; gap: 6px; align-content: start; min-height: 140px; }
+.cal-day { background: var(--panel-2); border: 1px solid var(--border); border-radius: 12px; padding: 8px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; align-content: start; min-height: 140px; min-width: 0; container-type: inline-size; }
 .calendar.month .cal-day { min-height: 84px; cursor: pointer; }
 .cal-day.other { opacity: .45; }
 .cal-day.is-today { border-color: var(--accent); }
 .cal-day.drop { outline: 2px dashed var(--accent); }
 .cal-head { font-size: 12px; color: var(--muted); }
 .cal-head.today b { background: var(--accent); color: #fff; border-radius: 99px; padding: 1px 7px; }
-.post-card { display: flex; gap: 8px; background: #0c1626; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px; padding: 6px; cursor: pointer; }
+.post-card { display: flex; gap: 8px; background: #0c1626; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: 10px; padding: 6px; cursor: pointer; min-width: 0; }
+/* Cards fit narrow day columns: the text side shrinks and its badge row wraps instead of spilling into the next day. */
+.post-card > div:last-child { flex: 1; min-width: 0; }
+.post-card .row { flex-wrap: wrap; row-gap: 2px; }
 .post-card[draggable="true"] { cursor: grab; }
 .post-card.published { border-left-color: var(--ok); }
 .post-card.failed { border-left-color: var(--bad); }
 .post-card.publishing { border-left-color: var(--warn); }
-.post-card .pc-title { font-size: 12px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.post-card .pc-title { font-size: 12px; font-weight: 600; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+/* Narrow day columns: drop the thumbnail so the time, title and status keep the card's whole width. */
+@container (max-width: 130px) { .post-card .thumb-mini { display: none; } }
 .post-card .st { color: var(--muted); font-size: 11px; }
 .thumb-mini { width: 30px; height: 54px; border-radius: 6px; background: #000 center/cover; flex: none; }
 .thumb-mini.lg { width: 72px; height: 128px; }
@@ -200,7 +205,9 @@ main { padding: 24px; max-width: 1400px; margin: 0 auto; }
 .ic.spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .job .row > span:first-child { display: inline-flex; align-items: center; gap: 6px; }
-.post-card .st, .post-list .item b { display: inline-flex; align-items: center; gap: 4px; }
+.post-list .item b { display: inline-flex; align-items: center; gap: 4px; }
+.post-card .st { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; }
+.post-card .st > span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
 .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #ff2d55; margin-right: 6px; box-shadow: 0 0 0 3px rgba(255, 45, 85, .2); }
 .notice.info { background: rgba(47, 123, 255, .12); border-color: rgba(47, 123, 255, .4); color: #b9d5ff; text-align: center; }
 

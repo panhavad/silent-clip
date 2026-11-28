@@ -284,7 +284,7 @@ export class ScheduleView {
       <div style="min-width:0">
         <div class="row small" style="gap:6px"><span class="plat ${p.platform}">${m.icon}</span><b>${hhmm(p.publishedAt || p.scheduledAt)}</b>${p.source === 'auto' ? '<span class="chip auto">auto</span>' : ''}${p.clipDeleted ? '<span class="chip gone">deleted</span>' : ''}</div>
         <div class="pc-title">${esc(p.clip?.title || '')}</div>
-        <div class="small st">${STATUS[p.status] || p.status}${p.clip?.score != null ? ` · ${icon('flame')}${p.clip.score}` : ''}</div>
+        <div class="small st"><span>${STATUS[p.status] || p.status}</span>${p.clip?.score != null ? `<span>${icon('flame')}${p.clip.score}</span>` : ''}</div>
       </div></div>`;
   }
 
