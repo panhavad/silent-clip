@@ -326,6 +326,52 @@ test('a server restart does not fail uploads: Chrome uploads carry on, server up
   await call(`/api/ext/links/${(await call('/api/ext/links')).data[0].id}`, { method: 'DELETE' });
 });
 
+test('Tasks in progress: lists running and waiting posts, and Stop ends them without a retry', async () => {
+  const { db } = await import('../server/db.js');
+  const ext = (p, body) => realFetch(base + p, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }).then((r) => r.json());
+  const { token } = (await call('/api/ext/pair', { method: 'POST', body: { name: 'Chrome' } })).data;
+  await ext('/api/ext/hello', { youtube: { loggedIn: true, name: 'Tmor Model' } });
+  const post = async (title) => (await call('/api/posts', { method: 'POST', body: { clipId: (await uploadClip(title, 70)).id, platform: 'youtube' } })).data;
+  const row = (id) => db.prepare('SELECT status, error, attempts FROM posts WHERE id = ?').get(id);
+
+  // Due, waiting for the extension: listed, and Stop unschedules it.
+  const waiting = await post('Waiting for Chrome');
+  let { tasks } = (await call('/api/tasks')).data;
+  const w = tasks.find((t) => t.id === `post:${waiting.id}`);
+  assert.deepEqual([w.kind, w.cancel.label], ['waiting', 'Unschedule']);
+  assert.match(w.label, /Waiting to post "Waiting for Chrome" to YouTube/);
+  await call(`/api/posts/${waiting.id}/stop`, { method: 'POST' });
+  assert.equal(row(waiting.id).status, 'canceled');
+
+  // Uploading in the user's Chrome: listed with its step; Stop fails it for good and the extension is told to stop.
+  const running = await post('Uploading in Chrome');
+  await ext(`/api/ext/jobs/${running.id}/claim`);
+  await ext(`/api/ext/jobs/${running.id}/step`, { step: 'YouTube: Uploading 40%' });
+  ({ tasks } = (await call('/api/tasks')).data);
+  const r = tasks.find((t) => t.id === `post:${running.id}`);
+  assert.deepEqual([r.kind, r.detail, r.cancel.label], ['post', 'YouTube: Uploading 40%', 'Stop']);
+  assert.match(r.label, /in your Chrome/);
+  assert.equal((await call('/api/tasks')).data.uploading, true);
+  await call(`/api/posts/${running.id}/stop`, { method: 'POST' });
+  assert.deepEqual([row(running.id).status, row(running.id).error], ['failed', 'Stopped by you']);
+  assert.equal((await ext(`/api/ext/jobs/${running.id}/step`, { step: 'Publishing' })).stop, true, 'the extension hears it on its next report');
+  await ext(`/api/ext/jobs/${running.id}/result`, { ok: false, error: 'Tab closed' });
+  assert.equal(row(running.id).status, 'failed', 'a late failure from the closed tab does not schedule a retry');
+  assert.ok(!(await call('/api/tasks')).data.tasks.some((t) => t.id === `post:${running.id}`));
+
+  // Uploading in the server browser (demo): Stop ends it mid-way, and it is not retried.
+  await call(`/api/ext/links/${(await call('/api/ext/links')).data[0].id}`, { method: 'DELETE' });
+  await call('/api/accounts/youtube/login', { method: 'POST' });
+  const server = await post('Uploading on the server');
+  // Earlier tests may have left a due post for this account; one post per account runs at a time.
+  for (let i = 0; i < 200 && row(server.id).status !== 'publishing'; i++) { runDuePosts(); await new Promise((res) => setTimeout(res, 50)); }
+  assert.equal(row(server.id).status, 'publishing');
+  await call(`/api/posts/${server.id}/stop`, { method: 'POST' });
+  await new Promise((res) => setTimeout(res, 1500));
+  assert.deepEqual([row(server.id).status, row(server.id).error], ['failed', 'Stopped by you'], 'stays stopped, no retry and not posted');
+  await call('/api/accounts/youtube', { method: 'DELETE' });
+});
+
 test('expired accounts: due posts wait and nothing new is planned', async () => {
   const { db } = await import('../server/db.js');
   const { planUser, createPost, EXPIRED_STEP } = await import('../server/publisher.js');

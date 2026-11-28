@@ -22,7 +22,15 @@ const dryRun = () => process.env.PUBLISH_DRY_RUN === 'true';
 /** postId -> { userId, lastAt, pressed } for uploads running in a user's Chrome right now. */
 const claims = new Map();
 /** Uploads running in users' Chrome right now that reported lately (the server waits for them before it stops). */
-export const extPostsRunning = (now = Date.now()) => [...claims.values()].filter((c) => now - c.lastAt < 2 * 60000).length;
+export function extPostsRunning(now = Date.now()) {
+  const running = db.prepare("SELECT 1 FROM posts WHERE id = ? AND status = 'publishing'");
+  let n = 0;
+  for (const [id, c] of claims) {
+    if (!running.get(id)) claims.delete(id);
+    else if (now - c.lastAt < 2 * 60000) n++;
+  }
+  return n;
+}
 
 /**
  * After a restart: uploads in users' Chrome kept going while the server was down. Track them again (they report
@@ -137,7 +145,7 @@ router.post('/api/ext/jobs/:id/claim', (req, res) => {
     recordFailure(p, { message: 'Clip was deleted', final: true }, { attempts: p.attempts + 1 });
     return res.status(410).json({ error: 'Clip was deleted' });
   }
-  const r = db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = 'Starting in your Chrome', shot = 0, via = 'extension', pressed = 0 WHERE id = ? AND status = 'scheduled'").run(p.id);
+  const r = db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = 'Starting in your Chrome', shot = 0, via = 'extension', pressed = 0, started_at = ? WHERE id = ? AND status = 'scheduled'").run(Date.now(), p.id);
   if (!r.changes) return res.status(409).json({ error: `Post is ${p.status}` });
   claims.set(p.id, { userId: p.user_id, lastAt: Date.now(), pressed: false });
   res.json({ job: jobView({ ...p, attempts: p.attempts }) });
@@ -146,6 +154,11 @@ router.post('/api/ext/jobs/:id/claim', (req, res) => {
 router.post('/api/ext/jobs/:id/step', (req, res) => {
   const p = ownPost(req);
   if (!p) return res.status(404).json({ error: 'Not found' });
+  // Stopped from "Tasks in progress" (or settled some other way): tell the extension to stop the upload.
+  if (p.status !== 'publishing') {
+    claims.delete(p.id);
+    return res.json({ ok: true, status: p.status, stop: true });
+  }
   const step = String(req.body?.step || '').slice(0, 120);
   if (step) db.prepare("UPDATE posts SET step = ? WHERE id = ? AND status = 'publishing'").run(step, p.id);
   if (req.body?.final) db.prepare('UPDATE posts SET pressed = 1 WHERE id = ?').run(p.id);
@@ -169,6 +182,8 @@ router.post('/api/ext/jobs/:id/result', (req, res) => {
   const b = req.body || {};
   const claim = claims.get(p.id);
   claims.delete(p.id);
+  // Already settled (stopped by the user): a late failure changes nothing, but a late success is still recorded.
+  if (p.status !== 'publishing' && !b.ok) return res.json({ ok: true, ignored: true });
   if (b.ok) {
     const url = typeof b.url === 'string' && /^https:\/\/(www\.)?(youtube\.com|youtu\.be|studio\.youtube\.com)\//.test(b.url) ? b.url : null;
     recordPublished(p, { url, externalId: String(b.externalId || '').slice(0, 40) || null });

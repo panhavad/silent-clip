@@ -17,6 +17,8 @@ import { skeleton, showLoading } from './loader.js';
 import { mountStreamerSearch } from './streamer-search.js';
 import { lockApp, warnExpiry } from './expired.js';
 import { startTour, appTourSteps } from './tour.js';
+import { mountTasks, setServerTasks, tasksPanelOpen } from './tasks.js';
+import { openBrowserViewer } from './browser-view.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -96,17 +98,21 @@ const schedule = new ScheduleView($('.schedule-root'), {
   const PLAT = { youtube: 'YouTube', tiktok: 'TikTok', instagram: 'Instagram' };
   const report = async () => {
     try {
-      const results = await api(`/api/posts/results?since=${since}`);
+      const results = await api(`/api/posts/results?since=${since}`, { background: true });
       for (const p of results.slice(-5)) {
         const title = p.clip?.title || 'clip';
         const ok = p.status === 'published';
-        // An attempt that failed but goes out again by itself isn't a failure yet.
+        // An attempt that failed but goes out again by itself isn't a failure yet; one you stopped isn't either.
         const retrying = p.status === 'scheduled';
+        const stopped = /^Stopped by you/.test(p.error || '');
+        // Stopping already said so; only the warning that Publish had been pressed is worth repeating.
+        if (p.error === 'Stopped by you') continue;
         const msg = ok ? `Posted to ${PLAT[p.platform]}: ${title}`
-          : retrying ? `${PLAT[p.platform]} post will be retried: ${p.error || ''}`
-            : `${PLAT[p.platform]} post failed: ${p.error || 'unknown error'}`;
-        toast(msg, ok ? 'ok' : retrying ? '' : 'error');
-        if (retrying) continue;
+          : stopped ? `Stopped posting to ${PLAT[p.platform]}: ${title}${p.error !== 'Stopped by you' ? ` (${p.error.replace(/^Stopped by you /, '')})` : ''}`
+            : retrying ? `${PLAT[p.platform]} post will be retried: ${p.error || ''}`
+              : `${PLAT[p.platform]} post failed: ${p.error || 'unknown error'}`;
+        toast(msg, ok ? 'ok' : retrying || stopped ? '' : 'error');
+        if (retrying || stopped) continue;
         if (document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
           new Notification(ok ? `Posted to ${PLAT[p.platform]}` : `${PLAT[p.platform]} post failed`, { body: ok ? title : `${title}: ${p.error || ''}`, icon: '/favicon.svg' });
         }
@@ -120,10 +126,41 @@ const schedule = new ScheduleView($('.schedule-root'), {
   };
   report();
   setInterval(report, 15000);
-  // Is a post uploading right now (server browser or the extension)? The page then doesn't reload itself.
-  const live = async () => { try { postsUploading = (await api('/api/posts/live')).length > 0; } catch { /* keep the last answer */ } };
-  live();
-  setInterval(live, 10000);
+}
+
+// ---------- "Tasks in progress": what's running on the server / in your Chrome, with Stop ----------
+{
+  const refreshViews = () => {
+    if (!$('[data-view="schedule"]').classList.contains('hidden')) schedule.renderCalendar?.();
+    if (!$('[data-view="clips"]').classList.contains('hidden')) library.load().catch(() => {});
+  };
+  mountTasks({
+    before: $('.help-btn'),
+    onWatch: (t) => openBrowserViewer({ sessionId: t.sessionId, mode: 'watch', title: t.label }),
+  });
+  let timer = null;
+  let count = 0;
+  const poll = async () => {
+    clearTimeout(timer);
+    try {
+      const { tasks, uploading } = await api('/api/tasks', { background: true });
+      // Is a post uploading right now (server browser or the extension)? The page then doesn't reload itself.
+      postsUploading = uploading;
+      if (tasks.length < count) refreshViews();
+      count = tasks.length;
+      setServerTasks(tasks);
+    } catch { /* offline / restarting: keep the last list */ }
+    // Faster while the list is open or something is running, so progress and stops show at once.
+    timer = setTimeout(poll, tasksPanelOpen() || count ? 3000 : 10000);
+  };
+  poll();
+  window.addEventListener('sc-tasks-open', ({ detail }) => { if (detail.open) poll(); });
+  window.addEventListener('sc-task-stopped', ({ detail }) => {
+    toast(detail.kind === 'waiting' ? `Unscheduled: ${detail.label.replace(/^Waiting to post /, '')}` : detail.kind === 'browser' ? 'Login window closed' : `Stopped: ${detail.label.replace(/^Posting /, '')}`, 'ok');
+    refreshViews();
+    setTimeout(poll, 500);
+  });
+  window.addEventListener('sc-task-error', ({ detail }) => toast(`Couldn't stop it: ${detail.message}`, 'error'));
 }
 
 // ---------- watchers: in this browser, or on the server ----------
@@ -374,7 +411,7 @@ function handleAdminCommand(c) {
 
 async function heartbeat() {
   try {
-    const r = await api('/api/watch/heartbeat', { method: 'POST', body: { running, processing, mode, streamers: watchSnapshot() } });
+    const r = await api('/api/watch/heartbeat', { method: 'POST', body: { running, processing, mode, streamers: watchSnapshot() }, background: true });
     if (r.expired && !accessLocked) lockAccess(r);
     if (!r.expired && accessLocked) { location.reload(); return; }
     (r.commands || []).forEach(handleAdminCommand);

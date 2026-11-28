@@ -102,7 +102,7 @@ const STUDIO = `<!doctype html><body>
   });
 </script></body>`;
 
-test('the Chrome extension pairs from the popup and posts a clip through YouTube Studio', { skip, timeout: 180000 }, async () => {
+test('the Chrome extension pairs from the popup and posts a clip through YouTube Studio', { skip, timeout: 360000 }, async () => {
   const server = app.listen(0);
   const base = `http://127.0.0.1:${server.address().port}`;
   const studio = http.createServer((req, res) => {
@@ -185,6 +185,42 @@ test('the Chrome extension pairs from the popup and posts a clip through YouTube
     assert.deepEqual([got.report.presses, got.report.wentBack], [2, 0], 'pressed Publish again after the notice, then Publish anyway');
     assert.equal(got.closed, true, 'the "still processing" dialog was closed with Got it');
     assert.ok(log.log.some((l) => l.ok === true && /Posted/.test(l.text)), 'the popup shows the post in Recent activity');
+
+    // Stop from "Tasks in progress" while the extension is uploading: its tab closes and nothing is published.
+    got.report = null;
+    const post2 = await page.evaluate(async () => {
+      const fd = new FormData();
+      fd.append('meta', JSON.stringify({ streamer: 'xqc', title: 'Ext stop clip', viral: { score: 80 } }));
+      fd.append('video', new Blob([new Uint8Array(100000).fill(3)], { type: 'video/mp4' }), 'clip.mp4');
+      const clip = await (await fetch('/api/clips', { method: 'POST', body: fd })).json();
+      return (await fetch('/api/posts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clipId: clip.id, platform: 'youtube' }) })).json();
+    });
+    await new Promise((r) => setTimeout(r, 3500));
+    await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'pollNow' }));
+    const task = async () => (await page.evaluate(async () => (await fetch('/api/tasks')).json())).tasks.find((t) => t.id.endsWith(post2.id));
+    let t2;
+    for (let i = 0; i < 60; i++) {
+      t2 = await page.evaluate(async (id) => (await (await fetch('/api/tasks')).json()).tasks.find((t) => t.id === `post:${id}`), post2.id);
+      if (t2?.kind === 'post' && /Writing|audience|Next/.test(t2.detail)) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(t2?.kind, 'post', `the upload shows under Tasks in progress: ${JSON.stringify(t2)}`);
+    assert.match(t2.label, /Posting "Ext stop clip" to YouTube Shorts \(in your Chrome\)/);
+    assert.equal((await page.evaluate(async (id) => (await fetch(`/api/posts/${id}/stop`, { method: 'POST' })).status, post2.id)), 200);
+    let busy;
+    for (let i = 0; i < 40; i++) {
+      busy = (await sw.evaluate(() => chrome.storage.local.get('busy'))).busy;
+      if (!busy) break;
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    assert.equal(busy, null, 'the extension let go of the stopped post');
+    const tabsLeft = await sw.evaluate(async (u) => (await chrome.tabs.query({})).filter((t) => t.url?.startsWith(u)).length, studioUrl);
+    assert.equal(tabsLeft, 0, 'the upload tab was closed');
+    await new Promise((r) => setTimeout(r, 4000));
+    const p2 = await page.evaluate(async (id) => (await (await fetch('/api/posts?from=0&to=9e15')).json()).find((x) => x.id === id), post2.id);
+    assert.deepEqual([p2.status, p2.error], ['failed', 'Stopped by you']);
+    assert.equal(got.report, null, 'Publish was never pressed');
+    assert.equal(await task(), undefined, 'gone from Tasks in progress');
 
     // "From my Chrome": the SlientClip page asks the extension (only after the user's OK) for this Chrome's YouTube login.
     await sw.evaluate(() => chrome.cookies.set({ url: 'https://www.youtube.com/', domain: '.youtube.com', name: 'SID', value: 'sid-from-chrome', secure: true, expirationDate: Date.now() / 1000 + 86400 }));

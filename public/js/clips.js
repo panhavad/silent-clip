@@ -1,4 +1,5 @@
 import { api, esc, toast, timeAgo } from './api.js';
+import { startTask } from './tasks.js';
 import { shareClip, postText, UPLOAD_PAGES } from './publish.js';
 import { getAccounts, accountFor, PLATFORM_META, loginTo } from './accounts.js';
 import { openBrowserViewer } from './browser-view.js';
@@ -265,17 +266,20 @@ export class ClipLibrary {
    * Re-render a clip from its stored raw source (in the browser) with the hook caption and
    * subtitles. With `autoTranscribe` and no subtitles given, speech is transcribed first.
    */
-  async rerender(clip, { caption = clip.caption, subtitles = [], autoTranscribe = true, layout, camPosition, onStatus = () => {} } = {}) {
+  async rerender(clip, { caption = clip.caption, subtitles = [], autoTranscribe = true, layout, camPosition, onStatus = () => {}, signal } = {}) {
     const v = clip.viral || {};
     const s = v.source || {};
     layout ||= s.layout || 'blur';
     camPosition ||= s.camPosition || 'top';
+    // Canceled between stages, or mid-way through the download, the render or the upload.
+    const check = () => { if (signal?.aborted) throw Object.assign(new Error('Canceled'), { canceled: true }); };
     onStatus('Loading source…');
-    const res = await fetch(`/api/clips/${clip.id}/source`);
+    const res = await fetch(`/api/clips/${clip.id}/source`, { signal }).catch((e) => { check(); throw e; });
     if (!res.ok) throw new Error('Raw source was not kept for this clip');
-    const src = { bytes: new Uint8Array(await res.arrayBuffer()), ext: s.ext || 'ts', offsetSec: s.offset || 0, durationSec: s.duration || clip.duration || 30 };
+    const src = { bytes: new Uint8Array(await res.arrayBuffer().catch((e) => { check(); throw e; })), ext: s.ext || 'ts', offsetSec: s.offset || 0, durationSec: s.duration || clip.duration || 30 };
     let transcript;
     if (!subtitles.length && autoTranscribe) {
+      check();
       onStatus('Transcribing speech…');
       const language = v.language || (await getChannel(clip.streamer).catch(() => null))?.language || '';
       const sub = await autoSubtitles({
@@ -285,12 +289,15 @@ export class ClipLibrary {
       subtitles = sub.phrases;
       transcript = sub.text;
     }
+    check();
     const cam = layout === 'facecam' ? await planCam(clip.streamer, src, { known: s.cam, onStatus }) : null;
+    check();
     const out = await renderClip({
-      ...src, caption, subtitles,
+      ...src, caption, subtitles, signal,
       layout, cam, camPosition, resolution: s.resolution || '720x1280', captions: true, thumbAt: v.offsetInClip ?? 20,
       onProgress: (p) => onStatus(`Rendering ${Math.round(p * 100)}%`),
     });
+    check();
     onStatus('Saving…');
     const form = new FormData();
     form.append('video', out.video, 'clip.mp4');
@@ -299,7 +306,7 @@ export class ClipLibrary {
     form.append('subtitles', JSON.stringify(subtitles));
     form.append('source', JSON.stringify({ layout, cam, camPosition, rendered: out.layout }));
     if (transcript !== undefined) form.append('transcript', transcript);
-    Object.assign(clip, await api(`/api/clips/${clip.id}/video`, { method: 'PUT', form }));
+    Object.assign(clip, await api(`/api/clips/${clip.id}/video`, { method: 'PUT', form, signal, label: `Saving the re-rendered "${clip.title}"` }));
     return clip;
   }
 
@@ -394,15 +401,30 @@ export class ClipLibrary {
     if (!confirm(`Add captions + subtitles to ${todo.length} clip(s)? Rendering runs in this tab (~1–2 min per clip).`)) return;
     btn.disabled = true;
     let done = 0;
-    for (const c of todo) {
-      try {
-        await this.rerender(c, { onStatus: (t) => { btn.innerHTML = `${icon('loader', 'spin')}${done + 1}/${todo.length}: ${t}`; } });
-      } catch (e) { toast(`${c.title}: ${e.message}`, 'error'); }
-      done++;
+    let ok = 0;
+    const ctrl = new AbortController();
+    const task = startTask({ label: `Captioning ${todo.length} clip(s) in this tab`, cancel: () => ctrl.abort(), cancelLabel: 'Stop' });
+    try {
+      for (const c of todo) {
+        if (ctrl.signal.aborted) break;
+        try {
+          await this.rerender(c, {
+            signal: ctrl.signal,
+            onStatus: (t) => {
+              btn.innerHTML = `${icon('loader', 'spin')}${done + 1}/${todo.length}: ${t}`;
+              task.update(`${done + 1}/${todo.length} "${c.title}": ${t}`);
+            },
+          });
+          ok++;
+        } catch (e) { if (!e.canceled) toast(`${c.title}: ${e.message}`, 'error'); }
+        done++;
+      }
+    } finally {
+      task.done();
+      btn.disabled = false;
+      btn.innerHTML = `${icon('captions')}Caption all clips`;
     }
-    btn.disabled = false;
-    btn.innerHTML = `${icon('captions')}Caption all clips`;
-    toast(`Captioned ${done} clip(s)`, 'ok');
+    toast(ctrl.signal.aborted ? `Stopped: captioned ${ok} of ${todo.length} clip(s)` : `Captioned ${ok} clip(s)`, 'ok');
     this.load();
   }
 
@@ -497,7 +519,10 @@ export class ClipLibrary {
     $('.rerender').onclick = async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
+      btn.classList.add('is-busy');
       const status = $('.rr-status');
+      const ctrl = new AbortController();
+      const task = startTask({ label: `Re-rendering "${clip.title}" in this tab`, cancel: () => ctrl.abort() });
       try {
         await this.rerender(clip, {
           caption: $('.f-caption').value.trim(),
@@ -505,7 +530,8 @@ export class ClipLibrary {
           autoTranscribe: $('.f-subs-on').checked,
           layout: $('.f-layout').value,
           camPosition: $('.f-campos').value,
-          onStatus: (t) => { status.textContent = t; },
+          signal: ctrl.signal,
+          onStatus: (t) => { status.textContent = t; task.update(t); },
         });
         Object.assign(v, clip.viral);
         $('.cam-info').textContent = v.source?.layout === 'facecam' ? describePlan(v.source.cam) : '';
@@ -513,9 +539,13 @@ export class ClipLibrary {
         video.src = `${clip.videoUrl}?t=${Date.now()}`;
         status.textContent = 'Done';
       } catch (err) {
-        status.textContent = '';
-        toast(err.message, 'error');
-      } finally { btn.disabled = false; }
+        status.textContent = err.canceled ? 'Canceled' : '';
+        if (!err.canceled) toast(err.message, 'error');
+      } finally {
+        task.done();
+        btn.disabled = false;
+        btn.classList.remove('is-busy');
+      }
     };
 
     const panel = $('.post-panel');

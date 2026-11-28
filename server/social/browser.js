@@ -100,8 +100,9 @@ export class BrowserSession {
     this.id = crypto.randomUUID();
     this.userId = userId;
     this.platform = platform;
-    this.kind = kind; // 'login' | 'post' | 'check'
+    this.kind = kind; // 'login' | 'post' | 'check' | 'keeper'
     this.step = 'Starting browser';
+    this.startedAt = Date.now();
     this.frame = null;
     this.frameSeq = 0;
     this.lastActive = Date.now();

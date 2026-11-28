@@ -157,7 +157,10 @@ function filterGraph({ W, H, layout, geo, withOverlay, subs = [] }) {
  * @returns {Promise<{video: Blob, thumb: Blob, width: number, height: number, duration: number}>}
  */
 export function renderClip(job) {
-  const run = queue.then(() => doRender(job));
+  const run = queue.then(() => {
+    if (job.signal?.aborted) throw Object.assign(new Error('Canceled'), { canceled: true });
+    return doRender(job);
+  });
   queue = run.catch(() => {});
   track(run);
   return run;
@@ -184,7 +187,7 @@ export function extractAudio({ bytes, ext = 'ts', offsetSec = 0, durationSec = 3
 }
 
 async function doRender({ bytes, ext = 'ts', offsetSec = 0, durationSec = 30, caption = '',
-  layout: wanted = 'blur', cam = null, camPosition = 'top', resolution = '720x1280', captions = true, subtitles = [], thumbAt = 20, onProgress }) {
+  layout: wanted = 'blur', cam = null, camPosition = 'top', resolution = '720x1280', captions = true, subtitles = [], thumbAt = 20, onProgress, signal }) {
   const [W, H] = String(resolution).split('x').map(Number);
   const { layout, geo } = resolveLayout(W, H, wanted, cam, camPosition);
   const logTail = [];
@@ -192,8 +195,13 @@ async function doRender({ bytes, ext = 'ts', offsetSec = 0, durationSec = 30, ca
     (m) => { logTail.push(m); if (logTail.length > 30) logTail.shift(); },
     ({ time }) => onProgress?.(Math.min(1, Math.max(0, time / 1e6 / durationSec))),
   );
+  // Cancel: stopping the encoder makes the running exec() fail at once.
+  const stop = () => { try { ff.terminate(); } catch { /* already stopped */ } };
+  signal?.addEventListener('abort', stop, { once: true });
+  const canceled = () => Object.assign(new Error('Canceled'), { canceled: true });
   const withOverlay = captions && Boolean(caption);
   try {
+    if (signal?.aborted) throw canceled();
     await ff.writeFile(`in.${ext}`, bytes);
     if (withOverlay) await ff.writeFile('ov.png', await drawOverlay({ W, H, caption, layout, geo }));
     const { subY } = anchors(W, H, layout, geo);
@@ -215,13 +223,18 @@ async function doRender({ bytes, ext = 'ts', offsetSec = 0, durationSec = 30, ca
       '-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2',
       '-movflags', '+faststart', 'out.mp4',
     ];
-    const code = await ff.exec(args).catch((e) => { throw new Error(`${e?.message || e} - ${logTail.slice(-3).join(' | ')}`); });
+    const code = await ff.exec(args).catch((e) => { if (signal?.aborted) throw canceled(); throw new Error(`${e?.message || e} - ${logTail.slice(-3).join(' | ')}`); });
+    if (signal?.aborted) throw canceled();
     if (code !== 0) throw new Error(`ffmpeg failed (${code}): ${logTail.slice(-4).join(' | ')}`);
     const video = new Blob([await ff.readFile('out.mp4')], { type: 'video/mp4' });
     const thumb = await snapshot(video, thumbAt);
     return { video, thumb, width: W, height: H, duration: durationSec, layout };
+  } catch (e) {
+    if (signal?.aborted) throw canceled();
+    throw e;
   } finally {
-    ff.terminate();
+    signal?.removeEventListener('abort', stop);
+    stop();
   }
 }
 

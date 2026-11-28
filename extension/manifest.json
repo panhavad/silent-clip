@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "SlientClip Publisher",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Posts your SlientClip clips to YouTube Shorts from this Chrome, with the YouTube account you're already signed in to.",
   "minimum_chrome_version": "118",
   "permissions": ["storage", "alarms", "scripting", "tabs", "activeTab", "cookies", "debugger"],

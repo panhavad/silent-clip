@@ -256,9 +256,9 @@ async function startJob(job) {
   await log(`Posting "${job.clip.title}" to YouTube${job.dryRun ? ' (test mode)' : ''}…`);
   let tabId = null;
   try {
-    await api(`/api/ext/jobs/${job.id}/step`, { method: 'POST', body: { step: 'Downloading the clip to your Chrome' } });
+    if (!(await reportStep(job.id, 'Downloading the clip to your Chrome'))) return stopped(job.id, null);
     await videoFor(job.id);
-    await api(`/api/ext/jobs/${job.id}/step`, { method: 'POST', body: { step: 'Opening YouTube Studio in your Chrome' } });
+    if (!(await reportStep(job.id, 'Opening YouTube Studio in your Chrome'))) return stopped(job.id, null);
     const tab = await chrome.tabs.create({ url: uploadUrl || UPLOAD_URL, active: false });
     tabId = tab.id;
     await set({ busy: { jobId: job.id, tabId, at: Date.now() } });
@@ -281,6 +281,8 @@ async function startJob(job) {
 }
 
 async function finish(jobId, result, tabId) {
+  // Stopped from SlientClip while the tab was finishing: already handled.
+  if (stoppedJobs.has(jobId)) return;
   if (tabId) await keepAwake(tabId, false);
   await report(jobId, result);
   const { busy } = await get('busy');
@@ -295,6 +297,35 @@ async function finish(jobId, result, tabId) {
     if (tabId) await set({ lastFailedTab: tabId });
   }
   if (result.loggedOut) await set({ youtube: { loggedIn: false }, lastHello: 0 });
+  setTimeout(poll, 3000);
+}
+
+// ---------- stopping a post from SlientClip ("Tasks in progress" → Stop) ----------
+const stoppedJobs = new Set();
+
+/** Report a step. Returns false when SlientClip says the post was stopped (or is no longer running). */
+async function reportStep(jobId, step, final = false) {
+  try {
+    const r = await apiJson(`/api/ext/jobs/${jobId}/step`, { method: 'POST', body: { step, final }, tries: 2 });
+    return !r?.stop;
+  } catch {
+    return true; // can't reach SlientClip: carry on, the result is delivered later
+  }
+}
+
+/** The post was stopped in SlientClip: close its upload tab and free this Chrome for the next post. */
+async function stopped(jobId, tabId) {
+  if (stoppedJobs.has(jobId)) return;
+  stoppedJobs.add(jobId);
+  const { busy } = await get('busy');
+  tabId ||= busy?.jobId === jobId ? busy.tabId : null;
+  if (tabId) {
+    await keepAwake(tabId, false);
+    await chrome.tabs.remove(tabId).catch(() => {});
+  }
+  if (busy?.jobId === jobId) await set({ busy: null });
+  if (video?.jobId === jobId) video = null;
+  await log('Stopped a post from SlientClip.', null);
   setTimeout(poll, 3000);
 }
 
@@ -315,8 +346,9 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
           // The upload tab says Chrome stopped running it: switch "as if in front" on again.
           if (msg.hidden && sender.tab?.id) { if (!(await keepAwake(sender.tab.id))) await showTab(sender.tab.id); }
         }
-        await api(`/api/ext/jobs/${msg.jobId}/step`, { method: 'POST', body: { step: msg.step, final: Boolean(msg.final) }, tries: 2 }).catch(() => {});
-        reply({ ok: true });
+        const goOn = await reportStep(msg.jobId, msg.step, Boolean(msg.final));
+        reply({ ok: true, stop: !goOn });
+        if (!goOn) await stopped(msg.jobId, sender.tab?.id);
         return;
       }
       case 'wake': {

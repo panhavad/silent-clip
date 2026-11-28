@@ -7,6 +7,7 @@ import path from 'node:path';
 import { db, CLIPS_DIR, HISTORY_THUMBS_DIR, userSettings, accessExpired } from './db.js';
 import { pruneHistoryThumb } from './store.js';
 import { DRIVERS, connectedPlatforms, getAccount, publishWithBrowser, saveShot, SHOTS_DIR, youtubeRoute } from './social/index.js';
+import { getSession, liveSessions } from './social/browser.js';
 import { sleep } from './social/human.js';
 import { slotsForDay, dayKeyOf, toMinutes } from '../public/js/engine/slots.js';
 
@@ -147,16 +148,22 @@ export const serverPostRunning = (userId, platform) => busyProfiles.has(`${userI
 
 export const EXT_WAITING = 'Waiting for your Chrome (SlientClip extension)';
 export const EXPIRED_STEP = 'Paused: account access expired';
+export const STOPPED = 'Stopped by you';
 export const viaExtension = (userId, platform) => platform === 'youtube' && youtubeRoute(userId) === 'extension';
 
 async function publishOne(post) {
   inFlight.add(post.id);
   const profile = `${post.user_id}:${post.platform}`;
   busyProfiles.add(profile);
-  const live = { sessionId: null, step: 'Starting' };
+  const live = { sessionId: null, step: 'Starting', stopped: false };
   liveByPost.set(post.id, live);
-  db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = ?, shot = 0, via = 'server', pressed = 0 WHERE id = ?").run(live.step, post.id);
-  const step = (t) => { live.step = t; db.prepare('UPDATE posts SET step = ? WHERE id = ?').run(t, post.id); };
+  db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = ?, shot = 0, via = 'server', pressed = 0, started_at = ? WHERE id = ?").run(live.step, Date.now(), post.id);
+  // Stopped from "Tasks in progress": the next step ends the upload (the browser is closed too).
+  const step = (t) => {
+    if (live.stopped) throw Object.assign(new Error(STOPPED), { final: true });
+    live.step = t;
+    db.prepare('UPDATE posts SET step = ? WHERE id = ?').run(t, post.id);
+  };
   try {
     const clipRow = db.prepare('SELECT * FROM clips WHERE id = ?').get(post.clip_id);
     if (!clipRow) throw Object.assign(new Error('Clip was deleted'), { final: true });
@@ -174,6 +181,8 @@ async function publishOne(post) {
       });
     recordPublished(post, result);
   } catch (e) {
+    // Stopped by the user: the stop route already recorded it.
+    if (live.stopped) return;
     // A busy profile (user is logging in) doesn't count as a failed attempt.
     if (e.busy) {
       db.prepare("UPDATE posts SET status = 'scheduled', attempts = attempts - 1, scheduled_at = ?, step = ? WHERE id = ?").run(Date.now() + 60000, 'Waiting: the account browser is in use', post.id);
@@ -369,6 +378,61 @@ router.get('/api/posts/results', (req, res) => {
 router.get('/api/posts/live', (req, res) => {
   const rows = db.prepare(`${postQuery} WHERE p.user_id = ? AND p.status = 'publishing'`).all(req.user.id);
   res.json(rows.map(postRow));
+});
+
+/**
+ * "Tasks in progress": what is running for this user on the server or in their Chrome right now (posts being
+ * uploaded, posts that are due but still waiting, an open login window), with the way to stop each one.
+ */
+router.get('/api/tasks', (req, res) => {
+  const now = Date.now();
+  const label = (p) => PLATFORMS[p]?.label || p;
+  const title = (r) => r.title ?? r.clip_title ?? 'clip';
+  const tasks = [];
+  for (const r of db.prepare(`${postQuery} WHERE p.user_id = ? AND (p.status = 'publishing' OR (p.status = 'scheduled' AND p.scheduled_at <= ?)) ORDER BY p.scheduled_at`).all(req.user.id, now)) {
+    const live = liveByPost.get(r.id);
+    const running = r.status === 'publishing';
+    tasks.push({
+      id: `post:${r.id}`, kind: running ? 'post' : 'waiting', platform: r.platform,
+      label: `${running ? 'Posting' : 'Waiting to post'} "${title(r)}" to ${label(r.platform)}${running && r.via === 'extension' ? ' (in your Chrome)' : ''}`,
+      detail: live?.step || r.step || (running ? 'Starting' : 'Starting in a moment'),
+      startedAt: running ? r.started_at || r.scheduled_at : r.scheduled_at,
+      warn: running && r.pressed ? 'Publish was already pressed: stopping now may leave the video posted.' : null,
+      cancel: { method: 'POST', url: `/api/posts/${r.id}/stop`, label: running ? 'Stop' : 'Unschedule' },
+      sessionId: live?.sessionId || null,
+    });
+  }
+  // A login window someone left open keeps the account's browser busy (posts for it wait).
+  for (const s of liveSessions().filter((x) => x.userId === req.user.id && x.kind === 'login' && !x.closed)) {
+    tasks.push({
+      id: `browser:${s.id}`, kind: 'browser', platform: s.platform, label: `${label(s.platform)} login window is open`,
+      detail: s.step || 'Waiting for you to log in', startedAt: s.startedAt, sessionId: s.id,
+      cancel: { method: 'DELETE', url: `/api/browser/${s.id}`, label: 'Close' },
+    });
+  }
+  res.json({ tasks, uploading: tasks.some((t) => t.kind === 'post') });
+});
+
+/** Stop a post from "Tasks in progress": unschedule it if it hasn't started, or end the upload that is running. */
+router.post('/api/posts/:id/stop', async (req, res) => {
+  const p = ownPost(req);
+  if (!p) return res.status(404).json({ error: 'Not found' });
+  if (p.status === 'scheduled') {
+    db.prepare("UPDATE posts SET status = 'canceled', step = ? WHERE id = ?").run(STOPPED, p.id);
+    planUser(req.user.id);
+    return res.json({ ok: true, status: 'canceled' });
+  }
+  if (p.status !== 'publishing') return res.json({ ok: true, status: p.status });
+  const message = p.pressed ? `${STOPPED} after Publish was pressed. Check ${PLATFORMS[p.platform]?.label || p.platform}: it may already be posted.` : STOPPED;
+  db.prepare("UPDATE posts SET status = 'failed', error = ?, step = 'Stopped', finished_at = ? WHERE id = ? AND status = 'publishing'").run(message, Date.now(), p.id);
+  // Server browser: end it now. The user's Chrome (extension) is told on its next report and closes the tab.
+  const live = liveByPost.get(p.id);
+  if (live) {
+    live.stopped = true;
+    const s = live.sessionId && getSession(live.sessionId);
+    if (s) await s.close().catch(() => {});
+  }
+  res.json({ ok: true, status: 'failed' });
 });
 
 router.get('/api/posts/:id/screenshot', (req, res) => {

@@ -54,7 +54,7 @@ export class ServerManager extends EventTarget {
   async poll() {
     if (!this.running) return;
     try {
-      const data = await api('/api/server-watch');
+      const data = await api('/api/server-watch', { background: true });
       if (data.allowed === false) { this.detach(); this.#emit('revoked', {}); return; }
       // Watching was switched off elsewhere (e.g. by an administrator).
       if (data.running === false) { this.detach(); this.#emit('stopped', {}); return; }
