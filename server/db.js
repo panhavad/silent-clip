@@ -174,6 +174,13 @@ if (db.prepare('PRAGMA foreign_key_list(posts)').all().some((f) => f.table === '
     COMMIT;`);
 }
 db.exec('CREATE INDEX IF NOT EXISTS posts_clip ON posts(clip_id)');
+// How a running post is being uploaded ('server' browser or the user's Chrome 'extension'), and whether Publish
+// was pressed: a restart then only fails uploads it really stopped.
+{
+  const cols = new Set(db.prepare('PRAGMA table_info(posts)').all().map((c) => c.name));
+  if (!cols.has('via')) db.exec('ALTER TABLE posts ADD COLUMN via TEXT');
+  if (!cols.has('pressed')) db.exec('ALTER TABLE posts ADD COLUMN pressed INTEGER NOT NULL DEFAULT 0');
+}
 // Browsers paired through the SlientClip Chrome extension (they post to YouTube from the user's own Chrome).
 db.exec(`CREATE TABLE IF NOT EXISTS ext_links (
   id TEXT PRIMARY KEY,

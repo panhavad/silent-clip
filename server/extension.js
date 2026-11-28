@@ -9,7 +9,7 @@ import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { db, CLIPS_DIR, userSettings, accessExpired, EXPIRED_MESSAGE } from './db.js';
 import { extensionStatus, youtubeRoute } from './social/index.js';
-import { viaExtension, recordPublished, recordFailure, planUser } from './publisher.js';
+import { viaExtension, recordPublished, recordFailure, planUser, isDraining } from './publisher.js';
 
 export const EXT_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'extension');
 const PLATFORMS = ['youtube'];
@@ -21,6 +21,19 @@ const dryRun = () => process.env.PUBLISH_DRY_RUN === 'true';
 
 /** postId -> { userId, lastAt, pressed } for uploads running in a user's Chrome right now. */
 const claims = new Map();
+/** Uploads running in users' Chrome right now that reported lately (the server waits for them before it stops). */
+export const extPostsRunning = (now = Date.now()) => [...claims.values()].filter((c) => now - c.lastAt < 2 * 60000).length;
+
+/**
+ * After a restart: uploads in users' Chrome kept going while the server was down. Track them again (they report
+ * a step at least every 30 s); one that stays quiet is failed by the sweeper as usual.
+ */
+export function restoreClaims(now = Date.now()) {
+  for (const p of db.prepare("SELECT id, user_id, pressed FROM posts WHERE status = 'publishing' AND via = 'extension'").all()) {
+    if (!claims.has(p.id)) claims.set(p.id, { userId: p.user_id, lastAt: now, pressed: Boolean(p.pressed) });
+  }
+  return claims.size;
+}
 
 export const router = express.Router();
 
@@ -108,6 +121,8 @@ function jobView(p) {
 router.get('/api/ext/jobs', (req, res) => {
   const uid = req.extUser.id;
   if (accessExpired(req.extUser)) return res.json({ jobs: [], expired: true });
+  // Stopping for a restart: nothing new starts (it would be cut off); the next process hands it out.
+  if (isDraining()) return res.json({ jobs: [] });
   const due = db.prepare("SELECT * FROM posts WHERE user_id = ? AND status = 'scheduled' AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 20").all(uid, Date.now())
     .filter((p) => PLATFORMS.includes(p.platform) && viaExtension(uid, p.platform));
   res.json({ jobs: due.map(jobView).filter(Boolean) });
@@ -115,13 +130,14 @@ router.get('/api/ext/jobs', (req, res) => {
 
 router.post('/api/ext/jobs/:id/claim', (req, res) => {
   if (accessExpired(req.extUser)) return res.status(403).json({ error: EXPIRED_MESSAGE, code: 'expired' });
+  if (isDraining()) return res.status(503).json({ error: 'SlientClip is restarting; the post goes out in a minute' });
   const p = ownPost(req);
   if (!p || !PLATFORMS.includes(p.platform)) return res.status(404).json({ error: 'Not found' });
   if (!db.prepare('SELECT 1 FROM clips WHERE id = ?').get(p.clip_id)) {
     recordFailure(p, { message: 'Clip was deleted', final: true }, { attempts: p.attempts + 1 });
     return res.status(410).json({ error: 'Clip was deleted' });
   }
-  const r = db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = 'Starting in your Chrome', shot = 0 WHERE id = ? AND status = 'scheduled'").run(p.id);
+  const r = db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = 'Starting in your Chrome', shot = 0, via = 'extension', pressed = 0 WHERE id = ? AND status = 'scheduled'").run(p.id);
   if (!r.changes) return res.status(409).json({ error: `Post is ${p.status}` });
   claims.set(p.id, { userId: p.user_id, lastAt: Date.now(), pressed: false });
   res.json({ job: jobView({ ...p, attempts: p.attempts }) });
@@ -132,7 +148,8 @@ router.post('/api/ext/jobs/:id/step', (req, res) => {
   if (!p) return res.status(404).json({ error: 'Not found' });
   const step = String(req.body?.step || '').slice(0, 120);
   if (step) db.prepare("UPDATE posts SET step = ? WHERE id = ? AND status = 'publishing'").run(step, p.id);
-  const c = claims.get(p.id) || { userId: p.user_id, pressed: false };
+  if (req.body?.final) db.prepare('UPDATE posts SET pressed = 1 WHERE id = ?').run(p.id);
+  const c = claims.get(p.id) || { userId: p.user_id, pressed: Boolean(p.pressed) };
   claims.set(p.id, { ...c, lastAt: Date.now(), pressed: c.pressed || Boolean(req.body?.final) });
   res.json({ ok: true, status: p.status });
 });
@@ -159,7 +176,7 @@ router.post('/api/ext/jobs/:id/result', (req, res) => {
     db.prepare('UPDATE ext_links SET yt_logged_in = 1, yt_checked_at = ? WHERE id = ?').run(Date.now(), req.extLink.id);
     return res.json({ ok: true });
   }
-  const pressed = Boolean(b.pressedPost || claim?.pressed);
+  const pressed = Boolean(b.pressedPost || claim?.pressed || p.pressed);
   let message = String(b.error || 'The upload failed in your Chrome').slice(0, 400);
   if (b.loggedOut) {
     db.prepare('UPDATE ext_links SET yt_logged_in = 0, yt_checked_at = ? WHERE id = ?').run(Date.now(), req.extLink.id);
@@ -188,6 +205,8 @@ export function sweepStaleClaims(now = Date.now()) {
 }
 
 export function startExtensionSweeper() {
+  const n = restoreClaims();
+  if (n) console.log(`[ext] following ${n} upload(s) still running in users' Chrome`);
   setInterval(sweepStaleClaims, 60000).unref();
 }
 

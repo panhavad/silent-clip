@@ -9,11 +9,11 @@ import {
   googleConfigured, googleStart, googleCallback,
 } from './auth.js';
 import { masterPlaylist, mediaPlaylist } from './twitch.js';
-import { router as publisher, startScheduler, planUser } from './publisher.js';
+import { router as publisher, startScheduler, planUser, stopStartingPosts, serverPostsRunning } from './publisher.js';
 import { router as socialRouter, startSessionKeepAlive } from './social/index.js';
 import { startSessionKeepers } from './social/keeper.js';
 import { closeAllSessions } from './social/browser.js';
-import { router as extensionRouter, startExtensionSweeper } from './extension.js';
+import { router as extensionRouter, startExtensionSweeper, extPostsRunning } from './extension.js';
 import { router as admin } from './admin.js';
 import { router as backup } from './backup.js';
 import { router as serverWatchRouter, startServerWatchers, syncUser, shutdownServerWatchers } from './watch/manager.js';
@@ -317,6 +317,9 @@ app.put('/api/clips/:id/video', clipFiles, (req, res) => {
     const r = getClip(req);
     if (!r) return res.status(404).json({ error: 'Not found' });
     if (!req.files?.video?.[0]) return res.status(400).json({ error: 'Missing video' });
+    if (db.prepare("SELECT 1 FROM posts WHERE clip_id = ? AND status = 'publishing'").get(r.id)) {
+      return res.status(409).json({ error: 'This clip is being uploaded right now. Re-render it once the post has finished.' });
+    }
     const dir = userDir(req.user.id);
     const size = req.files.video[0].size;
     storeFile(req, 'video', path.join(dir, r.video_file));
@@ -349,6 +352,9 @@ app.put('/api/clips/:id/video', clipFiles, (req, res) => {
 app.delete('/api/clips/:id', (req, res) => {
   const r = getClip(req);
   if (!r) return res.status(404).json({ error: 'Not found' });
+  if (db.prepare("SELECT 1 FROM posts WHERE clip_id = ? AND status = 'publishing'").get(r.id)) {
+    return res.status(409).json({ error: 'This clip is being uploaded right now. Delete it once the post has finished.' });
+  }
   removeClip(r);
   res.json({ ok: true });
 });
@@ -410,13 +416,27 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   startExtensionSweeper();
   // Docker stops/redeploys with SIGTERM. Close the social browsers cleanly first: a killed Chrome loses the
   // login cookies Google rotated in the last minute, and reusing the old ones makes Google sign it out.
+  // Uploads that are running are let finish first (still serving, so users' Chrome can report back), up to
+  // SHUTDOWN_POST_WAIT_SEC; nothing new starts meanwhile.
+  const POST_WAIT_MS = Number(process.env.SHUTDOWN_POST_WAIT_SEC ?? 270) * 1000;
   let stopping = false;
   const shutdown = async (sig) => {
     if (stopping) return;
     stopping = true;
-    markEnded(`stopped by ${sig}`);
+    stopStartingPosts();
     const flushed = shutdownServerWatchers();
-    console.log(`[shutdown] ${sig}: saved watch state${flushed ? `, queued ${flushed} clip(s) being captured` : ''}; closing browsers…`);
+    console.log(`[shutdown] ${sig}: saved watch state${flushed ? `, queued ${flushed} clip(s) being captured` : ''}`);
+    const end = Date.now() + POST_WAIT_MS;
+    let said = 0;
+    while ((serverPostsRunning() || extPostsRunning()) && Date.now() < end) {
+      if (Date.now() - said > 15000) {
+        said = Date.now();
+        console.log(`[shutdown] waiting for ${serverPostsRunning()} server and ${extPostsRunning()} Chrome upload(s) to finish (up to ${Math.round((end - Date.now()) / 1000)} s)…`);
+      }
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+    markEnded(`stopped by ${sig}`);
+    console.log('[shutdown] closing browsers…');
     server.close();
     const timer = setTimeout(() => process.exit(0), 20000);
     timer.unref();
@@ -425,6 +445,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
+  // The local dev runner asks over IPC (on Windows a signal would kill the process outright).
+  process.on('message', (m) => { if (m === 'shutdown') shutdown('dev restart'); });
+  if (process.send) process.on('disconnect', () => shutdown('dev runner closed'));
 }
 
 export default app;

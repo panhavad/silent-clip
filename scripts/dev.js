@@ -13,11 +13,23 @@ let timer = null;
 function start() {
   const args = ['server/index.js'];
   if (fs.existsSync(path.join(root, '.env'))) args.unshift('--env-file=.env');
-  child = spawn(process.execPath, args, { cwd: root, stdio: 'inherit' });
+  // 'ipc': a restart asks the server to stop gracefully, so a post that is uploading can finish first.
+  child = spawn(process.execPath, args, { cwd: root, stdio: ['inherit', 'inherit', 'inherit', 'ipc'] });
   child.on('exit', (code, signal) => {
-    if (signal !== 'SIGTERM' && !timer) console.log(`[dev] server exited (${code}); waiting for changes`);
+    if (signal !== 'SIGTERM' && !timer && !stopping) console.log(`[dev] server exited (${code}); waiting for changes`);
     child = null;
   });
+}
+
+let stopping = false;
+/** Ask the server to stop (it lets running uploads finish), and kill it if it doesn't within `ms`. */
+function stopChild(ms = 5 * 60000) {
+  if (!child) return;
+  const c = child;
+  stopping = true;
+  c.once('exit', () => { stopping = false; });
+  try { c.send('shutdown'); } catch { c.kill('SIGTERM'); }
+  setTimeout(() => { if (c.exitCode === null) c.kill('SIGTERM'); }, ms).unref();
 }
 
 function restart(file) {
@@ -25,7 +37,7 @@ function restart(file) {
   timer = setTimeout(() => {
     console.log(`[dev] ${path.relative(root, file)} changed, restarting`);
     const go = () => { timer = null; start(); };
-    if (child) { child.once('exit', go); child.kill('SIGTERM'); } else go();
+    if (child) { child.once('exit', go); stopChild(); } else go();
   }, 150);
 }
 
@@ -52,5 +64,11 @@ for (const rel of ['package.json', '.git/logs/HEAD']) {
   fs.watchFile(file, { interval: 1000 }, (cur, prev) => { if (cur.mtimeMs !== prev.mtimeMs) restart(file); });
 }
 
-process.on('SIGINT', () => { child?.kill('SIGTERM'); process.exit(0); });
+process.on('SIGINT', () => {
+  if (!child) process.exit(0);
+  console.log('[dev] stopping (running uploads finish first; press Ctrl+C again to stop now)');
+  process.once('SIGINT', () => { child?.kill('SIGTERM'); process.exit(0); });
+  child.once('exit', () => process.exit(0));
+  stopChild();
+});
 start();

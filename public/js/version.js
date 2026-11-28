@@ -47,13 +47,14 @@ function reloadFresh(assets) {
 /**
  * Keeps the page on the deployed release. When the server runs newer code than this page, the page reloads itself
  * as soon as nothing would be lost; until then `pill` (a button) offers the update. `busy()` reports page work a
- * reload would interrupt (watching or rendering in this browser).
+ * reload would interrupt (watching or rendering in this browser); `hold()` only postpones the automatic reload
+ * (a post is uploading), the button still updates at once.
  */
-export function watchForUpdates(loaded, pill, { busy = () => false } = {}) {
+export function watchForUpdates(loaded, pill, { busy = () => false, hold = () => false } = {}) {
   if (!loaded) return;
   let target = null;
   let timer = null;
-  const blocked = () => busy() || userBusy();
+  const blocked = () => busy() || hold() || userBusy();
 
   const apply = () => {
     if (!target || timer) return;

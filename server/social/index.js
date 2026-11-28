@@ -267,7 +267,7 @@ function normalizeCookies(list, driver) {
  * Post a clip by driving the logged-in browser profile. Resolves { url, externalId }.
  * Errors carry `.final` (don't retry: logged out, or failed after pressing Post) and `.screenshot`.
  */
-export async function publishWithBrowser({ user, platform, file, clip, onStep, onSession }) {
+export async function publishWithBrowser({ user, platform, file, clip, onStep, onSession, onPressed }) {
   const d = DRIVERS[platform];
   const settings = userSettings(user);
   const session = await openSession({ userId: user.id, platform, kind: 'post', headed: settings.publishView === 'foreground' });
@@ -279,7 +279,7 @@ export async function publishWithBrowser({ user, platform, file, clip, onStep, o
     if (!loggedIn && !d.passiveLoginUrl) throw new LoggedOutError(d.label);
     const onHealed = () => logLoginEvent(user.id, platform, true, `Posting: ${d.label} had signed out; signed back in automatically`);
     const out = await d.publish({
-      page: session.page, file, clip, settings, step, onHealed, account: getAccount(user.id, platform), final: () => { pressedPost = true; },
+      page: session.page, file, clip, settings, step, onHealed, account: getAccount(user.id, platform), final: () => { pressedPost = true; onPressed?.(); },
     });
     step('Posted');
     touchAccount(user.id, platform, { loggedIn: true, checkedAt: Date.now(), refreshedAt: Date.now(), reason: null });
@@ -390,7 +390,12 @@ router.post('/api/accounts/:platform/cookies', async (req, res) => {
 });
 
 router.delete('/api/accounts/:platform', async (req, res) => {
-  if (!DRIVERS[req.params.platform]) return res.status(404).json({ error: 'Unknown platform' });
+  const d = DRIVERS[req.params.platform];
+  if (!d) return res.status(404).json({ error: 'Unknown platform' });
+  // Logging out closes the server browser, which would cut off an upload in it.
+  if (db.prepare("SELECT 1 FROM posts WHERE user_id = ? AND platform = ? AND status = 'publishing' AND via = 'server'").get(req.user.id, d.id)) {
+    return res.status(409).json({ error: `A ${d.label} post is uploading in the server browser right now. Log out once it has finished.` });
+  }
   await removeAccount(req.user.id, req.params.platform);
   db.prepare("DELETE FROM posts WHERE user_id = ? AND platform = ? AND status = 'scheduled' AND source = 'auto'").run(req.user.id, req.params.platform);
   res.json({ ok: true });

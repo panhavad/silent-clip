@@ -39,8 +39,12 @@ let accessLocked = false; // an administrator's expiry date passed: read-only
 
 $('.me-name').textContent = me.name || me.email;
 renderVersion($('.ver'), config.build);
-// Updates itself to a new release, but never while watching or rendering in this browser.
-watchForUpdates(config.build, $('.update-pill'), { busy: () => (running && processing === 'browser') || rendering() || transcribing() });
+// Updates itself to a new release, but never while watching or rendering in this browser, or while a post uploads.
+let postsUploading = false;
+watchForUpdates(config.build, $('.update-pill'), {
+  busy: () => (running && processing === 'browser') || rendering() || transcribing(),
+  hold: () => postsUploading,
+});
 if (me.avatar) $('.me-avatar').src = me.avatar; else $('.me-avatar').classList.add('hidden');
 $('.logout').onclick = async () => { await api('/api/auth/logout', { method: 'POST' }); location.href = '/'; };
 
@@ -96,8 +100,13 @@ const schedule = new ScheduleView($('.schedule-root'), {
       for (const p of results.slice(-5)) {
         const title = p.clip?.title || 'clip';
         const ok = p.status === 'published';
-        const msg = ok ? `Posted to ${PLAT[p.platform]}: ${title}` : `${PLAT[p.platform]} post failed: ${p.error || 'unknown error'}`;
-        toast(msg, ok ? 'ok' : 'error');
+        // An attempt that failed but goes out again by itself isn't a failure yet.
+        const retrying = p.status === 'scheduled';
+        const msg = ok ? `Posted to ${PLAT[p.platform]}: ${title}`
+          : retrying ? `${PLAT[p.platform]} post will be retried: ${p.error || ''}`
+            : `${PLAT[p.platform]} post failed: ${p.error || 'unknown error'}`;
+        toast(msg, ok ? 'ok' : retrying ? '' : 'error');
+        if (retrying) continue;
         if (document.hidden && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
           new Notification(ok ? `Posted to ${PLAT[p.platform]}` : `${PLAT[p.platform]} post failed`, { body: ok ? title : `${title}: ${p.error || ''}`, icon: '/favicon.svg' });
         }
@@ -111,6 +120,10 @@ const schedule = new ScheduleView($('.schedule-root'), {
   };
   report();
   setInterval(report, 15000);
+  // Is a post uploading right now (server browser or the extension)? The page then doesn't reload itself.
+  const live = async () => { try { postsUploading = (await api('/api/posts/live')).length > 0; } catch { /* keep the last answer */ } };
+  live();
+  setInterval(live, 10000);
 }
 
 // ---------- watchers: in this browser, or on the server ----------

@@ -294,6 +294,38 @@ test('Chrome extension: pair, post YouTube through it, claim a due post, upload 
   await call('/api/accounts/youtube', { method: 'DELETE' });
 });
 
+test('a server restart does not fail uploads: Chrome uploads carry on, server uploads before Publish start again', async () => {
+  const { db } = await import('../server/db.js');
+  const { recoverInterruptedPosts } = await import('../server/publisher.js');
+  const ext = (p, body) => realFetch(base + p, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const { token } = (await call('/api/ext/pair', { method: 'POST', body: { name: 'Chrome' } })).data;
+  await ext('/api/ext/hello', { youtube: { loggedIn: true, name: 'Tmor Model' } });
+  const post = async (title) => (await call('/api/posts', { method: 'POST', body: { clipId: (await uploadClip(title, 70)).id, platform: 'youtube' } })).data;
+  const row = (id) => db.prepare('SELECT status, step, error, via, pressed FROM posts WHERE id = ?').get(id);
+
+  const chrome = await post('In my Chrome');
+  await ext(`/api/ext/jobs/${chrome.id}/claim`);
+  await ext(`/api/ext/jobs/${chrome.id}/step`, { step: 'Publishing', final: true });
+  assert.deepEqual([row(chrome.id).via, row(chrome.id).pressed], ['extension', 1]);
+  const before = await post('Server, before Publish');
+  const after = await post('Server, after Publish');
+  db.prepare("UPDATE posts SET status = 'publishing', via = 'server', attempts = 1, pressed = 0 WHERE id = ?").run(before.id);
+  db.prepare("UPDATE posts SET status = 'publishing', via = 'server', attempts = 1, pressed = 1 WHERE id = ?").run(after.id);
+  assert.equal((await call(`/api/clips/${chrome.clipId}`, { method: 'DELETE' })).status, 409, 'a clip being uploaded is not deleted');
+
+  recoverInterruptedPosts();
+  assert.equal(row(chrome.id).status, 'publishing', 'the upload in Chrome is left running');
+  assert.deepEqual([row(before.id).status, row(before.id).error], ['scheduled', null], 'not pressed yet: started again, no failure');
+  assert.match(row(before.id).step, /server restarted/);
+  assert.equal(row(after.id).status, 'failed', 'pressed Publish: not repeated blindly');
+  assert.match(row(after.id).error, /after pressing Publish/);
+
+  // The Chrome upload finishes and reports to the new process.
+  await ext(`/api/ext/jobs/${chrome.id}/result`, { ok: true, url: 'https://www.youtube.com/shorts/afterRestart1', externalId: 'afterRestart1' });
+  assert.equal(row(chrome.id).status, 'published');
+  await call(`/api/ext/links/${(await call('/api/ext/links')).data[0].id}`, { method: 'DELETE' });
+});
+
 test('expired accounts: due posts wait and nothing new is planned', async () => {
   const { db } = await import('../server/db.js');
   const { planUser, createPost, EXPIRED_STEP } = await import('../server/publisher.js');

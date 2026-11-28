@@ -136,6 +136,14 @@ async function demoPublish(platform, clipId, step) {
 
 const inFlight = new Set();
 const busyProfiles = new Set();
+// Set when the server is stopping: running uploads are let finish, nothing new starts.
+let draining = false;
+export function stopStartingPosts() { draining = true; }
+export const isDraining = () => draining;
+/** Uploads this server process is running in its own browsers right now. */
+export const serverPostsRunning = () => inFlight.size;
+/** Is a post of this user + platform uploading in the server browser right now? */
+export const serverPostRunning = (userId, platform) => busyProfiles.has(`${userId}:${platform}`);
 
 export const EXT_WAITING = 'Waiting for your Chrome (SlientClip extension)';
 export const EXPIRED_STEP = 'Paused: account access expired';
@@ -147,7 +155,7 @@ async function publishOne(post) {
   busyProfiles.add(profile);
   const live = { sessionId: null, step: 'Starting' };
   liveByPost.set(post.id, live);
-  db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = ?, shot = 0 WHERE id = ?").run(live.step, post.id);
+  db.prepare("UPDATE posts SET status = 'publishing', attempts = attempts + 1, step = ?, shot = 0, via = 'server', pressed = 0 WHERE id = ?").run(live.step, post.id);
   const step = (t) => { live.step = t; db.prepare('UPDATE posts SET step = ? WHERE id = ?').run(t, post.id); };
   try {
     const clipRow = db.prepare('SELECT * FROM clips WHERE id = ?').get(post.clip_id);
@@ -160,7 +168,10 @@ async function publishOne(post) {
     if (!fs.existsSync(file)) throw Object.assign(new Error('The clip video file is missing on the server'), { final: true });
     const result = dryRun() || acc.demo
       ? await demoPublish(post.platform, post.clip_id, step)
-      : await publishWithBrowser({ user, platform: post.platform, file, clip, onStep: step, onSession: (id) => { live.sessionId = id; } });
+      : await publishWithBrowser({
+        user, platform: post.platform, file, clip, onStep: step, onSession: (id) => { live.sessionId = id; },
+        onPressed: () => db.prepare('UPDATE posts SET pressed = 1 WHERE id = ?').run(post.id),
+      });
     recordPublished(post, result);
   } catch (e) {
     // A busy profile (user is logging in) doesn't count as a failed attempt.
@@ -199,7 +210,7 @@ export function recordFailure(post, e, { attempts, step = null, shot = 0 } = {})
 
 let ticking = false;
 export async function runDuePosts({ wait = false } = {}) {
-  if (ticking) return;
+  if (ticking || draining) return;
   ticking = true;
   try {
     const due = db.prepare("SELECT * FROM posts WHERE status = 'scheduled' AND scheduled_at <= ? ORDER BY scheduled_at LIMIT 200").all(Date.now());
@@ -274,9 +285,25 @@ export function planAll() {
   }
 }
 
+/**
+ * After a restart: a server-browser upload died with the old process. Before Publish was pressed it's simply
+ * tried again (still up to 3 attempts); after, it may already be live, so it isn't repeated blindly. Uploads in
+ * the user's Chrome (extension) keep running and report back to this process, so they're left as they are.
+ */
+export function recoverInterruptedPosts(now = Date.now()) {
+  for (const p of db.prepare("SELECT * FROM posts WHERE status = 'publishing' AND via IS NOT 'extension'").all()) {
+    if (p.pressed) {
+      db.prepare("UPDATE posts SET status = 'failed', finished_at = ?, error = 'Interrupted by a server restart after pressing Publish. Check the platform, then press Retry if it was not posted.' WHERE id = ?").run(now, p.id);
+    } else if (p.attempts < 3) {
+      db.prepare("UPDATE posts SET status = 'scheduled', scheduled_at = ?, step = 'Restarting the upload (the server restarted)' WHERE id = ?").run(now + 15000, p.id);
+    } else {
+      db.prepare("UPDATE posts SET status = 'failed', finished_at = ?, error = 'Interrupted by server restarts 3 times before it could be published. Press Retry.' WHERE id = ?").run(now, p.id);
+    }
+  }
+}
+
 export function startScheduler() {
-  // The browser may already have pressed Post before the restart, so don't repeat it blindly.
-  db.prepare("UPDATE posts SET status = 'failed', finished_at = ?, error = 'Interrupted by a server restart. Check the platform, then press Retry if it was not posted.' WHERE status = 'publishing'").run(Date.now());
+  recoverInterruptedPosts();
   setInterval(() => runDuePosts().catch((e) => console.error('publisher', e)), 20000).unref();
   setInterval(planAll, 5 * 60000).unref();
   planAll();

@@ -135,7 +135,9 @@ Safety rules:
 - **Profiles survive redeploys.** A Chromium killed mid-session leaves a profile lock stamped with the old container's hostname, and a new container then refuses the profile ("in use by another computer"), which broke login, Check and posting after a redeploy. Locks whose Chromium is gone are now cleared automatically; a Chromium still closing is waited for.
 - **Same device every time.** The hidden browser presents exactly the identity of the visible one (the browser's real user agent and client hints, only without "Headless"), so a login made in a visible window isn't treated by Google as a session copied to another device.
 - Your SlientClip sign-in doesn't expire while you use it: every visit extends it to 400 days.
-- A failure **before** pressing Post is retried automatically (up to 3 times). A failure **after** pressing Post is never retried, because the video may already be live. The same applies to posts interrupted by a server restart.
+- A failure **before** pressing Post is retried automatically (up to 3 times). A failure **after** pressing Post is never retried, because the video may already be live.
+- **Restarts and redeploys don't fail posts.** On SIGTERM (Docker redeploy, `npm run dev` reload) the server stops starting new posts, keeps serving and lets uploads that are running finish, in the server browser and in users' Chrome, for up to `SHUTDOWN_POST_WAIT_SEC` (270 s; `docker-compose.yml` gives it a 5-minute `stop_grace_period`). If the server is stopped anyway, uploads in the user's Chrome carry on and report to the next process. A server-browser upload that was cut off is started again if it hadn't pressed Post yet, and is only reported as failed if it had.
+- While a post uploads, the page doesn't reload itself for an update (the **Update** button still works), and the clip can't be deleted or re-rendered, nor the account logged out, until it's done. An attempt that failed but will be retried is shown as *will be retried*, not as a failure.
 - Only one browser runs per account at a time; `MAX_PUBLISH_BROWSERS` (default 2) limits browsers server-wide.
 
 If a platform refuses the login in an automated browser (Google sometimes shows "This browser or app may not be secure"), log in on your own browser, export that site's cookies with the *Cookie-Editor* extension (**Export → JSON**), and use the upload button next to the account to import them. Export from a separate browser profile or a private window and close it without signing out: if the same Google login keeps being used in your everyday browser, Google rotates its cookies there and signs the imported copy out.
@@ -275,6 +277,7 @@ Set these in `.env` (Docker Compose passes the common ones through; see `.env.ex
 | `SOCIAL_KEEP_OPEN_REFRESH_MIN` / `SOCIAL_KEEP_OPEN_CHECK_HOURS` | `10` / `3` | How often the always-open page is reloaded / its login re-checked |
 | `SOCIAL_KEEP_OPEN_PLATFORMS` | `youtube` | Platforms kept open (comma-separated, e.g. `youtube,tiktok`) |
 | `EXT_STALE_MIN` | `15` | An extension upload that stops reporting this long is marked failed |
+| `SHUTDOWN_POST_WAIT_SEC` | `270` | On stop/redeploy, how long running uploads may finish before the server exits |
 | `PUBLISHED_TTL_HOURS` | `24` | Clips marked published are deleted after this long |
 | `DATA_DIR` | `./data` (`/data` in Docker) | Database, clips, browser profiles |
 | `FFMPEG_PATH` / `FONT_FILE` | `ffmpeg` / DejaVu Sans Bold | Server-side rendering |
