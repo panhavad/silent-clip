@@ -56,27 +56,32 @@ const STUDIO = `<!doctype html><body>
   const $ = (s) => document.querySelector(s);
   const input = $('input[type=file]');
   let nexts = 0;
+  // Like Studio: the dialog takes the file at once, but the form and dialogs are only drawn on an animation
+  // frame, which a tab Chrome isn't showing never gets.
+  const drawn = (fn) => requestAnimationFrame(() => fn());
   input.addEventListener('change', () => {
     const f = input.files[0];
     window.__file = { name: f.name, size: f.size, type: f.type };
-    $('#details').hidden = false;
+    window.__visAtUpload = document.visibilityState;
+    $('ytcp-uploads-dialog').setAttribute('workflow-step', 'DETAILS');
+    drawn(() => { $('#details').hidden = false; });
     setTimeout(() => { $('.progress-label').textContent = 'Upload complete'; }, 2500);
   });
   document.querySelectorAll('tp-yt-paper-radio-button').forEach((r) => r.addEventListener('click', () => {
     r.parentElement.querySelectorAll('tp-yt-paper-radio-button').forEach((o) => o.setAttribute('aria-checked', 'false'));
     r.setAttribute('aria-checked', 'true');
   }));
-  $('#next-button').addEventListener('click', () => { if (++nexts === 3) $('#vis').hidden = false; });
+  $('#next-button').addEventListener('click', () => { if (++nexts === 3) drawn(() => { $('#vis').hidden = false; }); });
   // Like Studio while its checks still run: the 1st Publish only gets a "Got it" notice, the 2nd asks to
   // "Publish anyway" (or go back), and once published a "still processing" dialog waits for "Got it".
   let presses = 0, wentBack = 0;
-  const dialog = (tag, html) => { const d = document.createElement(tag); d.style.display = 'block'; d.innerHTML = html; document.body.append(d); return d; };
+  const dialog = (tag, html) => { const d = document.createElement(tag); d.style.display = 'none'; d.innerHTML = html; document.body.append(d); drawn(() => { d.style.display = 'block'; }); return d; };
   const publish = async () => {
     const report = {
       file: window.__file, title: $('#title-textarea #textbox').innerText, description: $('#description-textarea #textbox').innerText,
       notKids: document.querySelector('[name=VIDEO_MADE_FOR_KIDS_NOT_MFK]').getAttribute('aria-checked'),
       visibility: [...document.querySelectorAll('#vis tp-yt-paper-radio-button')].find((r) => r.getAttribute('aria-checked') === 'true')?.getAttribute('name'),
-      nexts, presses, wentBack,
+      nexts, presses, wentBack, visAtUpload: window.__visAtUpload,
     };
     await fetch('/report', { method: 'POST', body: JSON.stringify(report) });
     $('ytcp-uploads-dialog').remove();
@@ -176,6 +181,7 @@ test('the Chrome extension pairs from the popup and posts a clip through YouTube
     assert.equal(got.report.title, 'Ext E2E clip');
     assert.match(got.report.description, /Huge play[\s\S]*#gaming[\s\S]*#Shorts/);
     assert.deepEqual([got.report.notKids, got.report.visibility, got.report.nexts], ['true', 'PUBLIC', 3]);
+    assert.equal(got.report.visAtUpload, 'visible', 'the background upload tab runs as if it were in front');
     assert.deepEqual([got.report.presses, got.report.wentBack], [2, 0], 'pressed Publish again after the notice, then Publish anyway');
     assert.equal(got.closed, true, 'the "still processing" dialog was closed with Got it');
     assert.ok(log.log.some((l) => l.ok === true && /Posted/.test(l.text)), 'the popup shows the post in Recent activity');

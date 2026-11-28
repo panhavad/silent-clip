@@ -39,14 +39,21 @@ export function getAccount(userId, platform) {
 }
 
 // ---------- YouTube: server browser or the user's own Chrome (SlientClip extension) ----------
+const EXT_MANIFEST = path.resolve(import.meta.dirname, '..', '..', 'extension', 'manifest.json');
+/** Version of the extension this server hands out (extension.zip). */
+export const EXT_LATEST = (() => { try { return JSON.parse(fs.readFileSync(EXT_MANIFEST, 'utf8')).version; } catch { return null; } })();
+const verNum = (v) => String(v || '').split('.').reduce((n, x) => n * 1000 + (Number(x) || 0), 0);
+export const extOutdated = (v) => Boolean(v && EXT_LATEST && verNum(v) < verNum(EXT_LATEST));
+
 /** What the user's most recently seen SlientClip extension knows about YouTube in that Chrome. */
 export function extensionStatus(userId) {
   const l = db.prepare('SELECT * FROM ext_links WHERE user_id = ? ORDER BY COALESCE(last_seen_at, created_at) DESC LIMIT 1').get(userId);
-  if (!l) return { connected: false, online: false, loggedIn: null, name: null, lastSeenAt: null, version: null };
+  if (!l) return { connected: false, online: false, loggedIn: null, name: null, lastSeenAt: null, version: null, latest: EXT_LATEST, outdated: false };
   return {
     connected: true, online: Boolean(l.last_seen_at && Date.now() - l.last_seen_at < 3 * 60000),
     loggedIn: l.yt_logged_in === null || l.yt_logged_in === undefined ? null : Boolean(l.yt_logged_in),
     name: l.yt_name || null, lastSeenAt: l.last_seen_at || null, checkedAt: l.yt_checked_at || null, version: l.version || null, linkId: l.id,
+    latest: EXT_LATEST, outdated: extOutdated(l.version),
   };
 }
 

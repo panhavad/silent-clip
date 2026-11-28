@@ -125,7 +125,18 @@
   }
 
   let jobId = null;
-  const step = (text, final = false) => chrome.runtime.sendMessage({ type: 'step', jobId, step: text, final }).catch(() => {});
+  const hidden = () => document.visibilityState === 'hidden';
+  const step = (text, final = false) => chrome.runtime.sendMessage({ type: 'step', jobId, step: text, final, hidden: hidden() }).catch(() => {});
+
+  /** Chrome isn't running this tab as if it were on screen: ask the extension to switch that on again. */
+  async function ensureAwake() {
+    if (!hidden()) return;
+    await chrome.runtime.sendMessage({ type: 'wake' }).catch(() => {});
+    for (let i = 0; i < 10 && hidden(); i++) await sleep(300);
+  }
+
+  /** The step Studio's upload dialog is on (SELECT_FILES, DETAILS, …). Readable even when nothing is drawn. */
+  const workflowStep = () => find('ytcp-uploads-dialog')?.getAttribute('workflow-step') || null;
 
   async function loadVideo(job) {
     const parts = [];
@@ -176,19 +187,28 @@
       await pause(600, 1400);
 
       step('Uploading video');
+      await ensureAwake();
       const dt = new DataTransfer();
       dt.items.add(file);
       input = findAny(FILE_INPUT) || input;
       input.files = dt.files;
       input.dispatchEvent(new Event('change', { bubbles: true }));
-      const titleBox = () => { const el = find('#title-textarea #textbox'); return visible(el) && el; };
+      // The details form exists as soon as Studio takes the file; it's only drawn while the tab runs as if in front.
+      const titleBox = () => {
+        const el = find('#title-textarea #textbox');
+        return el && (visible(el) || (workflowStep() && workflowStep() !== 'SELECT_FILES')) && el;
+      };
       let title = await waitFor(titleBox, { timeout: 25000, what: 'the video details' }).catch(() => null);
-      if (!title) {
-        // Fallback: drop the file on the dialog like a drag-and-drop.
+      if (!title && (!workflowStep() || workflowStep() === 'SELECT_FILES')) {
+        // Studio didn't take the file: drop it on the dialog like a drag-and-drop.
         const zone = findAny(['ytcp-uploads-file-picker', '#content', 'ytcp-uploads-dialog']);
         zone?.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt }));
+      }
+      if (!title) {
+        await ensureAwake();
         title = await waitFor(titleBox, { timeout: 120000, what: 'the video details after uploading' });
       }
+      await ensureAwake();
       await pause(1200, 2500);
 
       step('Writing title and description');
@@ -210,6 +230,7 @@
 
       for (const label of ['Video elements', 'Checks', 'Visibility']) {
         step(`Next: ${label}`);
+        await ensureAwake();
         const notice = publishState();
         if (notice.state === 'gotIt') { await click(notice.el); await pause(); }
         const next = await waitFor(() => { const b = find('#next-button'); return b && !b.hasAttribute('disabled') && b.getAttribute('aria-disabled') !== 'true' && b; }, { timeout: 30000, what: 'the Next button' });
@@ -246,6 +267,7 @@
 
       step('Publishing', true);
       pressedPost = true;
+      await ensureAwake();
       await confirmPublish();
       return { ok: true, url: id ? `https://www.youtube.com/shorts/${id}` : 'https://studio.youtube.com/', externalId: id };
     } catch (e) {
@@ -253,10 +275,19 @@
     }
   }
 
+  /** Hand the result to the extension; retried in case its background worker is restarting. */
+  async function sendResult(id, result) {
+    for (let i = 0; i < 6; i++) {
+      const ok = await chrome.runtime.sendMessage({ type: 'result', jobId: id, result }).then((r) => r?.ok).catch(() => false);
+      if (ok) return;
+      await sleep(2000 * (i + 1));
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
     if (msg?.type !== 'run') return false;
     reply({ started: true });
-    run(msg.job).then((result) => chrome.runtime.sendMessage({ type: 'result', jobId: msg.job.id, result }));
+    run(msg.job).then((result) => sendResult(msg.job.id, result));
     return false;
   });
 })();

@@ -14,20 +14,32 @@ const get = (keys) => chrome.storage.local.get(keys);
 const set = (o) => chrome.storage.local.set(o);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function api(path, { method = 'GET', body } = {}) {
+/** One request to SlientClip. Network errors and a restarting server (502/503/504) are retried with backoff. */
+async function api(path, { method = 'GET', body, tries = 4 } = {}) {
   const { server, token } = await get(['server', 'token']);
   if (!server || !token) throw Object.assign(new Error('Not connected to SlientClip'), { unpaired: true });
-  const res = await fetch(server + path, {
-    method,
-    headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (res.status === 401) {
-    const msg = (await res.json().catch(() => ({}))).error || 'This browser was disconnected from SlientClip';
-    throw Object.assign(new Error(msg), { unpaired: true });
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(server + path, {
+        method,
+        headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(path.endsWith('/video') ? 10 * 60000 : 30000),
+      });
+    } catch (e) {
+      if (attempt >= tries) throw new Error(`Could not reach SlientClip (${e.name === 'TimeoutError' ? 'timed out' : e.message})`);
+      await sleep(2000 * 2 ** (attempt - 1));
+      continue;
+    }
+    if (res.status === 401) {
+      const msg = (await res.json().catch(() => ({}))).error || 'This browser was disconnected from SlientClip';
+      throw Object.assign(new Error(msg), { unpaired: true });
+    }
+    if ([502, 503, 504].includes(res.status) && attempt < tries) { await sleep(2000 * 2 ** (attempt - 1)); continue; }
+    if (!res.ok) throw Object.assign(new Error((await res.json().catch(() => ({}))).error || `SlientClip answered HTTP ${res.status}`), { status: res.status });
+    return res;
   }
-  if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || `SlientClip answered HTTP ${res.status}`);
-  return res;
 }
 const apiJson = async (p, o) => (await api(p, o)).json();
 
@@ -100,9 +112,11 @@ async function poll() {
     if (busy && Date.now() - busy.at < BUSY_TIMEOUT_MS) return;
     if (busy) {
       await log('The previous upload stopped responding; giving up on it.', false);
+      if (busy.tabId) await keepAwake(busy.tabId, false);
       await set({ busy: null });
     }
     await hello(false);
+    await flushResults();
     const { jobs } = await apiJson('/api/ext/jobs');
     await set({ lastPoll: Date.now(), status: 'ok', lastError: null });
     if (jobs.length) await startJob(jobs[0]);
@@ -129,6 +143,67 @@ function toBase64(bytes) {
   return btoa(s);
 }
 
+// ---------- keeping the upload tab running ----------
+// Chrome stops drawing a tab that isn't on screen (a background tab, a minimized or covered window, a locked
+// screen): YouTube Studio then never shows the video details and its progress freezes. Attaching the debugger
+// to our own upload tab with focus emulation makes Studio run as if it were the tab in front. Chrome shows a
+// "started debugging this browser" bar while a post uploads.
+const awake = new Set();
+
+async function emulateFront(tabId) {
+  const target = { tabId };
+  for (let i = 0; ; i++) {
+    try {
+      await chrome.debugger.sendCommand(target, 'Emulation.setFocusEmulationEnabled', { enabled: true });
+      break;
+    } catch (e) {
+      if (i >= 4) throw e;
+      await sleep(500);
+    }
+  }
+  await chrome.debugger.sendCommand(target, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+}
+
+/** Turn "run as if in front" on (or off) for an upload tab. Returns true when it is on. */
+async function keepAwake(tabId, on = true) {
+  if (!on) {
+    awake.delete(tabId);
+    await chrome.debugger.detach({ tabId }).catch(() => {});
+    return false;
+  }
+  chrome.tabs.update(tabId, { autoDiscardable: false }).catch(() => {});
+  if (!awake.has(tabId)) {
+    try {
+      await chrome.debugger.attach({ tabId }, '1.3').catch((e) => { if (!/already attached/i.test(e.message)) throw e; });
+      awake.add(tabId);
+    } catch {
+      return false;
+    }
+  }
+  return emulateFront(tabId).then(() => true, () => false);
+}
+
+chrome.debugger.onDetach.addListener(async ({ tabId }, reason) => {
+  if (!awake.delete(tabId)) return;
+  const { busy } = await get('busy');
+  if (busy?.tabId !== tabId) return;
+  // Pressing "Cancel" on Chrome's debugging bar is the user's choice: carry on with the tab shown instead.
+  if (reason === 'canceled_by_user') { await showTab(tabId); return; }
+  await sleep(1000);
+  if (!(await keepAwake(tabId))) await showTab(tabId);
+});
+
+/** Fallback when the debugger can't be used: bring the upload tab to the front of its window. */
+async function showTab(tabId) {
+  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+  await log('Showing the YouTube upload tab so Chrome keeps it running.');
+}
+
+// Cross-site redirects (youtube.com → studio.youtube.com) load a new page: switch it on again there.
+chrome.tabs.onUpdated.addListener((tabId, info) => {
+  if (info.status === 'complete' && awake.has(tabId)) emulateFront(tabId).catch(() => {});
+});
+
 // ---------- running a job ----------
 async function waitForLoad(tabId, timeout = 60000) {
   const end = Date.now() + timeout;
@@ -141,8 +216,31 @@ async function waitForLoad(tabId, timeout = 60000) {
   }
 }
 
+/** Send a job's result. If SlientClip can't be reached, keep it and send it again on the next check. */
 async function report(jobId, result) {
-  try { await api(`/api/ext/jobs/${jobId}/result`, { method: 'POST', body: result }); } catch (e) { await log(`Could not report the result: ${e.message}`, false); }
+  try {
+    await api(`/api/ext/jobs/${jobId}/result`, { method: 'POST', body: result, tries: 5 });
+  } catch (e) {
+    if (e.status && e.status !== 502 && e.status !== 503 && e.status !== 504) { await log(`Could not report the result: ${e.message}`, false); return; }
+    const { pendingResults = [] } = await get('pendingResults');
+    await set({ pendingResults: [...pendingResults.filter((r) => r.jobId !== jobId), { jobId, result, at: Date.now() }] });
+    await log(`SlientClip is unreachable (${e.message}); the result will be sent when it's back.`, false);
+  }
+}
+
+async function flushResults() {
+  const { pendingResults = [] } = await get('pendingResults');
+  if (!pendingResults.length) return;
+  const left = [];
+  for (const r of pendingResults) {
+    try {
+      await api(`/api/ext/jobs/${r.jobId}/result`, { method: 'POST', body: r.result, tries: 2 });
+    } catch (e) {
+      // Network trouble: keep it (for up to a day). The server answered something else: it's settled.
+      if (!e.status && Date.now() - r.at < 86400000) left.push(r);
+    }
+  }
+  await set({ pendingResults: left });
 }
 
 async function startJob(job) {
@@ -164,6 +262,8 @@ async function startJob(job) {
     const tab = await chrome.tabs.create({ url: uploadUrl || UPLOAD_URL, active: false });
     tabId = tab.id;
     await set({ busy: { jobId: job.id, tabId, at: Date.now() } });
+    await keepAwake(tabId);
+    if (!awake.has(tabId)) await showTab(tabId);
     let t = await waitForLoad(tabId);
     // /upload redirects to Studio (or to Google's sign-in when signed out); let it settle.
     await sleep(1500);
@@ -181,6 +281,7 @@ async function startJob(job) {
 }
 
 async function finish(jobId, result, tabId) {
+  if (tabId) await keepAwake(tabId, false);
   await report(jobId, result);
   const { busy } = await get('busy');
   if (busy?.jobId === jobId) await set({ busy: null });
@@ -209,9 +310,17 @@ chrome.runtime.onMessage.addListener((msg, sender, reply) => {
       }
       case 'step': {
         const { busy } = await get('busy');
-        if (busy?.jobId === msg.jobId) await set({ busy: { ...busy, at: Date.now() } });
-        await api(`/api/ext/jobs/${msg.jobId}/step`, { method: 'POST', body: { step: msg.step, final: Boolean(msg.final) } }).catch(() => {});
+        if (busy?.jobId === msg.jobId) {
+          await set({ busy: { ...busy, at: Date.now() } });
+          // The upload tab says Chrome stopped running it: switch "as if in front" on again.
+          if (msg.hidden && sender.tab?.id) { if (!(await keepAwake(sender.tab.id))) await showTab(sender.tab.id); }
+        }
+        await api(`/api/ext/jobs/${msg.jobId}/step`, { method: 'POST', body: { step: msg.step, final: Boolean(msg.final) }, tries: 2 }).catch(() => {});
         reply({ ok: true });
+        return;
+      }
+      case 'wake': {
+        reply({ ok: sender.tab?.id ? await keepAwake(sender.tab.id) : false });
         return;
       }
       case 'result':

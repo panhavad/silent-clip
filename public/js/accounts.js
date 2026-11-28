@@ -30,7 +30,8 @@ function extensionBox(a, links) {
     <div class="small muted">Uploads from the Chrome where you're already signed in to YouTube, so no YouTube login is kept on the server. Chrome must be open.</div>
     ${links.length ? `<div class="small">${yt}</div>
       <div class="small row" style="gap:8px;flex-wrap:wrap">Extension <b style="color:${online ? 'var(--ok)' : 'var(--warn)'}">${online ? 'online' : 'offline'}</b> · last seen ${e.lastSeenAt ? timeAgo(e.lastSeenAt) : 'never'}${e.version ? ` · v${esc(e.version)}` : ''}
-      <button class="btn sm ghost ext-unlink" data-id="${esc(links[0].id)}">Disconnect</button></div>` : '<div class="small muted">Not connected yet.</div>'}
+      <button class="btn sm ghost ext-unlink" data-id="${esc(links[0].id)}">Disconnect</button></div>
+      ${e.outdated ? `<div class="notice small">${icon('alert')}This Chrome runs extension v${esc(e.version)}; v${esc(e.latest)} uploads reliably even when Chrome is in the background or minimized. <a href="/extension.zip" download>Download it</a>, unzip over the old folder and press reload on it in <code>chrome://extensions</code>.</div>` : ''}` : '<div class="small muted">Not connected yet.</div>'}
     <details class="small"${links.length ? '' : ' open'}><summary>${links.length ? 'Setup steps' : 'Set it up (2 minutes)'}</summary><ol>
       <li><a href="/extension.zip" download>Download the extension</a> and unzip it.</li>
       <li>In Chrome open <code>chrome://extensions</code>, turn on <b>Developer mode</b>, press <b>Load unpacked</b> and pick the unzipped <code>slientclip-extension</code> folder.</li>
